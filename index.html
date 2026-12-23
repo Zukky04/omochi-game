@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>もちもちシミュレーター</title>
+<style>
+  :root { font-family: "Hiragino Maru Gothic ProN", system-ui, sans-serif; color: #4b3b35; }
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; overflow: hidden; }
+  body { background: radial-gradient(ellipse at 50% 40%, #fff7ea, #f6dcc4 75%); }
+  body[data-material="slime"] { background: radial-gradient(ellipse at 50% 40%, #effff6, #b5dfd2 75%); }
+  main { position: relative; width: 100%; height: 100dvh; }
+  #stage { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+  #stage.grabbing { cursor: grabbing; }
+  .panel { position: absolute; left: 50%; bottom: max(16px, env(safe-area-inset-bottom)); transform: translateX(-50%);
+    width: min(440px, calc(100% - 28px)); padding: 14px 18px; border-radius: 20px; background: #ffffffd9; box-shadow: 0 6px 24px #6b432822; }
+  .row { display: flex; gap: 8px; margin-bottom: 10px; }
+  button { flex: 1; min-height: 40px; border: 0; border-radius: 12px; background: #eee3da; color: inherit; font: inherit; font-size: 14px; cursor: pointer; }
+  button[aria-pressed="true"] { background: #6a4a3c; color: #fff; }
+  button:disabled { opacity: .6; cursor: wait; }
+  button:focus-visible, input:focus-visible { outline: 3px solid #e8935f; outline-offset: 2px; }
+  .slider { display: grid; grid-template-columns: 5.5em 1fr 3em; align-items: center; font-size: 13px; }
+  .slider input { width: 100%; min-height: 30px; margin: 0; accent-color: #e08a5a; }
+  output { text-align: right; font-variant-numeric: tabular-nums; }
+  #message { position: absolute; top: max(16px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); width: max-content;
+    max-width: calc(100% - 32px); margin: 0; padding: 8px 16px; border-radius: 16px; background: #ffffffd0; font-size: 13px; text-align: center; }
+  #video { position: absolute; top: 64px; right: 14px; width: 132px; border-radius: 12px; transform: scaleX(-1); }
+  #video[hidden] { display: none; }
+  .hand { position: absolute; left: 0; top: 0; width: 34px; height: 34px; margin: -17px; border: 3px solid #e8935f; border-radius: 50%; pointer-events: none; }
+  .hand.pinch { background: #e8935f99; }
+</style>
+</head>
+<body data-material="mochi">
+<main>
+  <canvas id="stage" aria-label="指でつまんだり押したりできる、もちもちの3Dモデル"></canvas>
+  <video id="video" autoplay muted playsinline hidden></video>
+  <p id="message" role="status">つまんで引っぱる・長押しでへこませる</p>
+  <div class="panel">
+    <div class="row">
+      <button type="button" data-material="mochi" aria-pressed="true">おもち</button>
+      <button type="button" data-material="slime" aria-pressed="false">スライム</button>
+      <button type="button" id="camera" aria-pressed="false">カメラで触る</button>
+    </div>
+    <div class="slider"><label for="soft">柔らかさ</label><input id="soft" type="range" min="0" max="100" value="60"><output id="softOut" for="soft">60%</output></div>
+    <div class="slider"><label for="bounce">ぷるぷる</label><input id="bounce" type="range" min="0" max="100" value="60"><output id="bounceOut" for="bounce">60%</output></div>
+  </div>
+</main>
+<script>
+(() => {
+  'use strict';
+  const $ = s => document.querySelector(s);
+  const canvas = $('#stage'), message = $('#message'), video = $('#video'), cameraButton = $('#camera');
+  const gl = canvas.getContext('webgl', { antialias: true, alpha: true, premultipliedAlpha: true });
+  if (!gl) { message.textContent = 'WebGLが使えるブラウザで開いてください。'; return; }
+
+  // ---- Mesh: subdivided icosahedron, squashed so it sits on the floor ----
+  const FLOOR = -0.62, TILT = 0.24, COS = Math.cos(TILT), SIN = Math.sin(TILT);
+  function icosphere(levels) {
+    const t = (1 + Math.sqrt(5)) / 2;
+    const v = [[-1,t,0],[1,t,0],[-1,-t,0],[1,-t,0],[0,-1,t],[0,1,t],[0,-1,-t],[0,1,-t],[t,0,-1],[t,0,1],[-t,0,-1],[-t,0,1]]
+      .map(p => { const l = Math.hypot(...p); return p.map(c => c / l); });
+    let f = [[0,11,5],[0,5,1],[0,1,7],[0,7,10],[0,10,11],[1,5,9],[5,11,4],[11,10,2],[10,7,6],[7,1,8],
+      [3,9,4],[3,4,2],[3,2,6],[3,6,8],[3,8,9],[4,9,5],[2,4,11],[6,2,10],[8,6,7],[9,8,1]];
+    for (let i = 0; i < levels; i++) {
+      const cache = new Map(), next = [];
+      const mid = (a, b) => {
+        const key = a < b ? a * 65536 + b : b * 65536 + a;
+        if (!cache.has(key)) {
+          const m = v[a].map((c, k) => c + v[b][k]), l = Math.hypot(...m);
+          cache.set(key, v.push(m.map(c => c / l)) - 1);
+        }
+        return cache.get(key);
+      };
+      for (const [a, b, c] of f) {
+        const x = mid(a, b), y = mid(b, c), z = mid(c, a);
+        next.push([a, x, z], [b, y, x], [c, z, y], [x, y, z]);
+      }
+      f = next;
+    }
+    return { v, f };
+  }
+  const mesh = icosphere(4), N = mesh.v.length;
+  const dir = new Float32Array(mesh.v.flat()), index = new Uint16Array(mesh.f.flat());
+  const rest = new Float32Array(N * 3), pos = new Float32Array(N * 3), normal = new Float32Array(N * 3);
+  const disp = new Float32Array(N * 3), vel = new Float32Array(N * 3), force = new Float32Array(N * 3);
+  const sets = Array.from({ length: N }, () => new Set());
+  for (const [a, b, c] of mesh.f) { sets[a].add(b).add(c); sets[b].add(a).add(c); sets[c].add(a).add(b); }
+  const neighbors = sets.map(s => [...s]);
+  for (let i = 0; i < N; i++) {
+    const x = dir[i * 3], y = dir[i * 3 + 1], z = dir[i * 3 + 2];
+    const spread = 1 + 0.12 * Math.max(0, -y);
+    rest[i * 3] = x * 1.02 * spread;
+    rest[i * 3 + 1] = Math.max(FLOOR, y * 0.74);
+    rest[i * 3 + 2] = z * 0.94 * spread;
+  }
+  pos.set(rest);
+
+  // ---- Materials and controls ----
+  const materials = {
+    mochi: { id: 0, stiff: 1, damp: 1, spread: 520 },
+    slime: { id: 1, stiff: 0.45, damp: 0.75, spread: 300 }
+  };
+  let material = materials.mochi, soft = 0.6, bounce = 0.6, mood = 0;
+  for (const button of document.querySelectorAll('button[data-material]')) {
+    button.addEventListener('click', () => {
+      material = materials[button.dataset.material];
+      document.body.dataset.material = button.dataset.material;
+      document.querySelectorAll('button[data-material]').forEach(b => b.setAttribute('aria-pressed', String(b === button)));
+      for (let i = 0; i < N; i++) vel[i * 3 + 1] += dir[i * 3 + 1] * 2.2;
+    });
+  }
+  $('#soft').addEventListener('input', e => { soft = e.target.value / 100; $('#softOut').textContent = e.target.value + '%'; });
+  $('#bounce').addEventListener('input', e => { bounce = e.target.value / 100; $('#bounceOut').textContent = e.target.value + '%'; });
+
+  // ---- Touch points (mouse, touch and hands share this) ----
+  const touches = new Map();
+  let scale = 1, aspect = 1;
+  const offsetY = 0.16;
+  const toView = (px, py) => {
+    const r = canvas.getBoundingClientRect();
+    return [((px - r.left) / r.width * 2 - 1) * aspect / scale, (1 - (py - r.top) / r.height * 2 - offsetY) / scale];
+  };
+  function pick(x, y) {
+    let best = -1, depth = -Infinity;
+    for (let i = 0; i < N; i++) {
+      const k = i * 3, vy = pos[k + 1] * COS - pos[k + 2] * SIN, vz = pos[k + 1] * SIN + pos[k + 2] * COS;
+      if ((pos[k] - x) ** 2 + (vy - y) ** 2 < 0.014 && vz > depth) { depth = vz; best = i; }
+    }
+    return best;
+  }
+  function beginTouch(id, x, y, poke) {
+    const hit = pick(x, y);
+    if (hit < 0) return false;
+    const list = [], radius = poke ? 0.2 : 0.3, h = hit * 3;
+    for (let i = 0; i < N; i++) {
+      const k = i * 3;
+      const d2 = (rest[k] - rest[h]) ** 2 + (rest[k + 1] - rest[h + 1]) ** 2 + (rest[k + 2] - rest[h + 2]) ** 2;
+      const w = Math.exp(-d2 / (radius * radius));
+      if (w > 0.02) list.push([i, w]);
+    }
+    touches.set(id, { x0: x, y0: y, x, y, list, poke, start: performance.now(), n: [dir[h], dir[h + 1], dir[h + 2]],
+      base: poke ? [0, 0, 0] : [disp[h], disp[h + 1], disp[h + 2]] });
+    return true;
+  }
+  canvas.addEventListener('pointerdown', e => {
+    if (!beginTouch('p' + e.pointerId, ...toView(e.clientX, e.clientY), false)) return;
+    canvas.classList.add('grabbing');
+    canvas.setPointerCapture(e.pointerId);
+  });
+  canvas.addEventListener('pointermove', e => {
+    const t = touches.get('p' + e.pointerId);
+    if (t) [t.x, t.y] = toView(e.clientX, e.clientY);
+  });
+  const endPointer = e => { touches.delete('p' + e.pointerId); if (!touches.size) canvas.classList.remove('grabbing'); };
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) canvas.addEventListener(type, endPointer);
+
+  // ---- Soft-body physics ----
+  function step(dt) {
+    const k0 = (150 - 128 * soft) * material.stiff, c = (15 - 13 * bounce) * material.damp;
+    let mean = 0;
+    for (let i = 0; i < N * 3; i++) mean += disp[i] * dir[i];
+    const pressure = -420 * mean / N;               // keeps the volume roughly constant
+    for (let i = 0; i < N; i++) {
+      const near = neighbors[i], k = i * 3;
+      for (let a = 0; a < 3; a++) {
+        let average = 0;
+        for (const j of near) average += disp[j * 3 + a];
+        force[k + a] = -k0 * disp[k + a] - c * vel[k + a] + material.spread * (average / near.length - disp[k + a]) + pressure * dir[k + a];
+      }
+    }
+    const now = performance.now();
+    for (const t of touches.values()) {
+      let dx = t.x - t.x0, dy = t.y - t.y0;
+      const length = Math.hypot(dx, dy), limit = 1.25;
+      if (length > limit) { dx *= limit / length; dy *= limit / length; }
+      // A still finger sinks in; pulling turns the press into a pinch.
+      const press = Math.min(1, (now - t.start) / 350) * (0.2 + 0.3 * soft) * (t.poke ? 1 : Math.max(0, 1 - length * 4));
+      const target = [t.base[0] + dx - t.n[0] * press, t.base[1] + dy * COS - t.n[1] * press, t.base[2] - dy * SIN - t.n[2] * press];
+      for (const [i, w] of t.list) {
+        for (let a = 0; a < 3; a++) {
+          const k = i * 3 + a;
+          force[k] += 1500 * w * (target[a] * w - disp[k]) - 24 * w * vel[k];
+        }
+      }
+    }
+    for (let i = 0; i < N * 3; i++) { vel[i] += force[i] * dt; disp[i] += vel[i] * dt; }
+    for (let i = 0; i < N; i++) {
+      const y = i * 3 + 1;
+      if (rest[y] + disp[y] < FLOOR) { disp[y] = FLOOR - rest[y]; if (vel[y] < 0) vel[y] = 0; vel[y - 1] *= 0.9; vel[y + 1] *= 0.9; }
+    }
+  }
+  function updateSurface() {
+    let peak = 0;
+    for (let i = 0; i < N * 3; i++) { pos[i] = rest[i] + disp[i]; peak = Math.max(peak, Math.abs(disp[i])); }
+    mood += (Math.min(1, Math.max(0, peak - 0.08) * 3) - mood) * 0.15;
+    normal.fill(0);
+    for (let i = 0; i < index.length; i += 3) {
+      const a = index[i] * 3, b = index[i + 1] * 3, c = index[i + 2] * 3;
+      const ux = pos[b] - pos[a], uy = pos[b + 1] - pos[a + 1], uz = pos[b + 2] - pos[a + 2];
+      const vx = pos[c] - pos[a], vy = pos[c + 1] - pos[a + 1], vz = pos[c + 2] - pos[a + 2];
+      const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+      for (const v of [a, b, c]) { normal[v] += nx; normal[v + 1] += ny; normal[v + 2] += nz; }
+    }
+    for (let i = 0; i < N * 3; i += 3) {
+      const l = Math.hypot(normal[i], normal[i + 1], normal[i + 2]) || 1;
+      normal[i] /= l; normal[i + 1] /= l; normal[i + 2] /= l;
+    }
+  }
+
+  // ---- Rendering ----
+  function program(vs, fs) {
+    const p = gl.createProgram();
+    for (const [type, source] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, source); gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+      gl.attachShader(p, s);
+    }
+    ['position', 'normal', 'direction'].forEach((name, i) => gl.bindAttribLocation(p, i, name));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    const uniforms = {};
+    for (let i = 0; i < gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i++) {
+      const name = gl.getActiveUniform(p, i).name;
+      uniforms[name] = gl.getUniformLocation(p, name);
+    }
+    return { p, uniforms };
+  }
+  const view = `
+    uniform vec2 scale; uniform float offsetY;
+    vec3 tilt(vec3 v) { return vec3(v.x, v.y * ${COS.toFixed(5)} - v.z * ${SIN.toFixed(5)}, v.y * ${SIN.toFixed(5)} + v.z * ${COS.toFixed(5)}); }
+    vec4 project(vec3 v) { v = tilt(v); return vec4(v.x * scale.x, v.y * scale.y + offsetY, -v.z * .3, 1.); }`;
+  const body = program(`
+    attribute vec3 position, normal, direction;
+    varying vec3 vNormal, vDir; varying float vHeight;
+    ${view}
+    void main() { vNormal = tilt(normal); vDir = direction; vHeight = position.y; gl_Position = project(position); }`, `
+    precision highp float;
+    varying vec3 vNormal, vDir; varying float vHeight;
+    uniform float material, mood;
+    float spot(vec2 p, vec2 r, float blur) { return 1. - smoothstep(1. - blur, 1. + blur, length(p / r)); }
+    void main() {
+      vec3 n = normalize(vNormal), light = normalize(vec3(-.45, .8, .7));
+      float diffuse = dot(n, light) * .5 + .5;
+      float rim = pow(1. - clamp(n.z, 0., 1.), 2.5);
+      float spec = max(0., dot(n, normalize(light + vec3(0., 0., 1.))));
+      vec3 mochi = mix(vec3(.84, .73, .68), vec3(1., .985, .96), diffuse) + rim * .06 + pow(spec, 18.) * .06;
+      vec3 slime = mix(vec3(.05, .50, .42), vec3(.45, .95, .70), diffuse) + rim * vec3(.25, .35, .22) + pow(spec, 90.) * .85;
+      slime += (1. - smoothstep(-.6, .3, vHeight)) * vec3(.10, .16, .06);
+      vec3 color = mix(mochi, slime, material);
+      if (vDir.z > 0.) {
+        vec2 p = vDir.xy - vec2(0., .12), q = vec2(abs(p.x), p.y);
+        vec3 ink = mix(vec3(.27, .18, .16), vec3(.02, .22, .20), material);
+        float cheek = spot(q - vec2(.40, -.10), vec2(.105, .06), .6);
+        color = mix(color, vec3(1., .55, .52), cheek * (.45 + .3 * mood));
+        float eye = spot(q - vec2(.25, .03), vec2(.036, mix(.052, .013, mood)), .15);
+        float smile = (1. - smoothstep(.008, .015, abs(p.y + .085 - p.x * p.x * 5.))) * (1. - smoothstep(.07, .08, q.x));
+        float opened = spot(p - vec2(0., -.08), vec2(.035, .042), .15);
+        color = mix(color, ink, max(eye, mix(smile, opened, smoothstep(.35, .65, mood))));
+      }
+      float alpha = mix(1., .9, material);
+      gl_FragColor = vec4(min(color, 1.) * alpha, alpha);
+    }`);
+  const shadow = program(`
+    attribute vec3 position; varying vec2 p; ${view}
+    void main() { p = position.xz; gl_Position = project(vec3(p.x * 1.7, ${FLOOR.toFixed(3)}, p.y * 1.6)); }`, `
+    precision mediump float; varying vec2 p;
+    void main() { float a = .3 * (1. - smoothstep(.35, 1., length(p))); gl_FragColor = vec4(vec3(.25, .13, .08) * a, a); }`);
+
+  const makeBuffer = (data, usage) => {
+    const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, data, usage); return b;
+  };
+  const posBuffer = makeBuffer(pos, gl.DYNAMIC_DRAW), normalBuffer = makeBuffer(normal, gl.DYNAMIC_DRAW), dirBuffer = makeBuffer(dir, gl.STATIC_DRAW);
+  const quad = makeBuffer(new Float32Array([-1,0,1, 1,0,1, -1,0,-1, 1,0,-1]), gl.STATIC_DRAW);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, index, gl.STATIC_DRAW);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  gl.enable(gl.CULL_FACE);
+  const attribute = (slot, buffer) => {
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer); gl.enableVertexAttribArray(slot); gl.vertexAttribPointer(slot, 3, gl.FLOAT, false, 0, 0);
+  };
+  function draw() {
+    const ratio = Math.min(devicePixelRatio || 1, 2);
+    const w = Math.max(1, Math.round(canvas.clientWidth * ratio)), h = Math.max(1, Math.round(canvas.clientHeight * ratio));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    aspect = w / h;
+    scale = Math.min(0.62, aspect * 0.72);
+    gl.viewport(0, 0, w, h);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    const use = ({ p, uniforms }) => {
+      gl.useProgram(p); gl.uniform2f(uniforms.scale, scale / aspect, scale); gl.uniform1f(uniforms.offsetY, offsetY);
+    };
+    use(shadow);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disableVertexAttribArray(1); gl.disableVertexAttribArray(2);
+    attribute(0, quad);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    use(body);
+    gl.uniform1f(body.uniforms.material, material.id);
+    gl.uniform1f(body.uniforms.mood, mood);
+    gl.enable(gl.DEPTH_TEST);
+    gl.bindBuffer(gl.ARRAY_BUFFER, posBuffer); gl.bufferSubData(gl.ARRAY_BUFFER, 0, pos);
+    gl.bindBuffer(gl.ARRAY_BUFFER, normalBuffer); gl.bufferSubData(gl.ARRAY_BUFFER, 0, normal);
+    attribute(0, posBuffer); attribute(1, normalBuffer); attribute(2, dirBuffer);
+    gl.drawElements(gl.TRIANGLES, index.length, gl.UNSIGNED_SHORT, 0);
+  }
+
+  // ---- Camera hand tracking (loaded only when requested; frames stay in the browser) ----
+  const CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+  const MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+  let landmarker = null, stream = null, lastVideoTime = -1;
+  const cursors = [0, 1].map(() => {
+    const el = document.createElement('div'); el.className = 'hand'; el.hidden = true; $('main').append(el); return el;
+  });
+  const pinching = [false, false];
+  function releaseHand(i) { touches.delete('h' + i); cursors[i].hidden = true; pinching[i] = false; }
+  function stopCamera() {
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    stream = null; video.srcObject = null; video.hidden = true; lastVideoTime = -1;
+    [0, 1].forEach(releaseHand);
+    cameraButton.setAttribute('aria-pressed', 'false'); cameraButton.textContent = 'カメラで触る';
+  }
+  cameraButton.addEventListener('click', async () => {
+    if (stream) { stopCamera(); message.textContent = 'つまんで引っぱる・長押しでへこませる'; return; }
+    cameraButton.disabled = true;
+    try {
+      if (!navigator.mediaDevices) throw Object.assign(new Error('insecure'), { name: 'InsecureError' });
+      message.textContent = 'カメラを準備しています…';
+      stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, facingMode: 'user' }, audio: false });
+      video.srcObject = stream; video.hidden = false;
+      await video.play();
+      if (!landmarker) {
+        message.textContent = '手の認識を読み込んでいます…';
+        const { FilesetResolver, HandLandmarker } = await import(CDN + '/vision_bundle.mjs');
+        landmarker = await HandLandmarker.createFromOptions(await FilesetResolver.forVisionTasks(CDN + '/wasm'),
+          { baseOptions: { modelAssetPath: MODEL }, runningMode: 'VIDEO', numHands: 2 });
+      }
+      cameraButton.setAttribute('aria-pressed', 'true'); cameraButton.textContent = 'カメラを止める';
+      message.textContent = '人差し指で押す・親指とつまんで引っぱる';
+    } catch (error) {
+      console.error(error);
+      stopCamera();
+      message.textContent = {
+        NotAllowedError: 'カメラが許可されていません。マウスやタッチで遊べます。',
+        NotFoundError: 'カメラが見つかりませんでした。マウスやタッチで遊べます。',
+        InsecureError: 'カメラにはhttpsかlocalhostが必要です。マウスやタッチで遊べます。'
+      }[error.name] || '手の認識を始められませんでした。マウスやタッチで遊べます。';
+    } finally { cameraButton.disabled = false; }
+  });
+  function trackHands() {
+    if (!stream || !landmarker || video.readyState < 2 || video.currentTime === lastVideoTime) return;
+    lastVideoTime = video.currentTime;
+    const found = landmarker.detectForVideo(video, performance.now());
+    const seen = new Set(), rect = canvas.getBoundingClientRect();
+    found.landmarks.forEach((marks, n) => {
+      let i = found.handednesses[n][0].categoryName === 'Left' ? 0 : 1;
+      if (seen.has(i)) i = 1 - i;
+      seen.add(i);
+      const ratio = video.videoWidth / video.videoHeight;
+      const span = (a, b) => Math.hypot((marks[a].x - marks[b].x) * ratio, marks[a].y - marks[b].y);
+      const closeness = span(4, 8) / Math.max(0.01, span(0, 9));
+      const pinch = closeness < (pinching[i] ? 0.45 : 0.3);
+      const at = pinch ? { x: (marks[4].x + marks[8].x) / 2, y: (marks[4].y + marks[8].y) / 2 } : marks[8];
+      const px = rect.left + (1 - at.x) * rect.width, py = rect.top + at.y * rect.height;
+      cursors[i].hidden = false;
+      cursors[i].classList.toggle('pinch', pinch);
+      cursors[i].style.transform = `translate(${px - rect.left}px, ${py - rect.top}px)`;
+      const id = 'h' + i, [x, y] = toView(px, py);
+      if (pinch !== pinching[i]) { touches.delete(id); pinching[i] = pinch; }
+      const t = touches.get(id);
+      if (!t) beginTouch(id, x, y, !pinch);
+      else if (pinch) { t.x = x; t.y = y; }
+      else if (Math.hypot(x - t.x0, y - t.y0) > 0.07) {
+        // An open finger slides over the surface instead of dragging it.
+        touches.delete(id);
+        if (beginTouch(id, x, y, true)) touches.get(id).start = t.start;
+      }
+    });
+    [0, 1].forEach(i => { if (!seen.has(i)) releaseHand(i); });
+  }
+
+  let last = performance.now(), pending = 0;
+  function frame(now) {
+    pending = Math.min(pending + Math.max(0, now - last) / 1000, 1 / 20); last = now;
+    try { trackHands(); } catch (error) { console.error(error); stopCamera(); message.textContent = '手の認識が止まりました。マウスやタッチで遊べます。'; }
+    while (pending >= 1 / 240) { step(1 / 240); pending -= 1 / 240; }
+    updateSurface(); draw();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
